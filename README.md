@@ -31,7 +31,7 @@ The limitation is that this is tied to the directory you are currently in. If yo
 
 clauhist reads `~/.claude/history.jsonl` — or `$CLAUDE_CONFIG_DIR/history.jsonl` if you have moved Claude Code's config directory — shows sessions from all working directories in one `fzf` list, and lets you reopen the one you want immediately.
 
-For Codex, clauhist reads local session rollouts under `~/.codex/sessions/` (or `$CODEX_HOME/sessions/`). These contain the session's working directory, timestamps, and user prompts. Internal agent sessions and archived sessions are excluded.
+For Codex, clauhist reads the working directory, timestamps, and user prompts from local session rollouts under `~/.codex/sessions/` (or `$CODEX_HOME/sessions/`). It reads plain `.jsonl` files directly and decompresses `.jsonl.zst` files as it reads them. Internal agent sessions and archived sessions are excluded.
 
 ---
 
@@ -231,7 +231,7 @@ The project directory has been deleted or moved. clauhist resumes a session by `
 
 clauhist is a local-only tool that works entirely on your machine.
 
-- **What it reads:** Claude Code's `history.jsonl`, Codex's `sessions/**/*.jsonl`, and OpenCode's SQLite session/message tables under their respective data directories. Codex rollouts contain transcripts; clauhist displays their session metadata and user prompts.
+- **What it reads:** Claude Code's `history.jsonl`, Codex's `sessions/**/*.jsonl` and `sessions/**/*.jsonl.zst`, and OpenCode's SQLite session/message tables under their respective data directories. Codex rollouts contain transcripts; clauhist displays their session metadata and user prompts.
 - **What it does NOT do:** clauhist does not call Anthropic or OpenAI APIs, and does not transmit history externally. Resuming starts the corresponding CLI, which uses its normal connection and settings.
 - **How it resumes sessions:** clauhist invokes `claude --resume <session-id>`, `codex resume <session-id>`, or `opencode --session <session-id>`. See the official [Claude Code CLI reference](https://docs.anthropic.com/en/docs/claude-code/cli-reference), [Codex CLI reference](https://developers.openai.com/codex/cli/reference/#codex-resume), and [OpenCode CLI reference](https://opencode.ai/docs/cli/).
 

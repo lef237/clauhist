@@ -1,5 +1,5 @@
 //! Read local Codex rollouts; history.jsonl alone does not contain the cwd.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -103,7 +103,7 @@ fn parse_rollout(reader: impl BufRead) -> Option<Session> {
     Some(session)
 }
 
-fn rollout_files(dir: &Path, files: &mut Vec<PathBuf>) {
+fn rollout_files(dir: &Path, files: &mut BTreeSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -112,16 +112,41 @@ fn rollout_files(dir: &Path, files: &mut Vec<PathBuf>) {
             continue;
         };
         // Do not follow symlinks out of the sessions tree.
+        let path = entry.path();
         if kind.is_dir() {
-            rollout_files(&entry.path(), files);
-        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "jsonl") {
-            files.push(entry.path());
+            rollout_files(&path, files);
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                files.insert(path);
+            } else if name.as_encoded_bytes().ends_with(b".jsonl.zst") {
+                files.insert(path.with_extension(""));
+            }
         }
     }
 }
 
+fn open_regular_file(path: &Path) -> Option<File> {
+    if path.symlink_metadata().ok()?.is_file() {
+        File::open(path).ok()
+    } else {
+        None
+    }
+}
+
+fn read_rollout(plain_path: &Path) -> Option<Session> {
+    // Codex can briefly leave both forms on disk. It prefers the plain file
+    // when resuming, so use that same copy for the list and preview.
+    if let Some(file) = open_regular_file(plain_path) {
+        return parse_rollout(BufReader::new(file));
+    }
+    let file = open_regular_file(&plain_path.with_extension("jsonl.zst"))?;
+    let decoder = zstd::stream::read::Decoder::new(file).ok()?;
+    parse_rollout(BufReader::new(decoder))
+}
+
 pub(super) fn read_sessions(config_dir: &Path, session_id: Option<&str>) -> Vec<Session> {
-    let mut files = Vec::new();
+    let mut files = BTreeSet::new();
     rollout_files(&config_dir.join("sessions"), &mut files);
     let mut sessions = HashMap::<String, Session>::new();
     for path in files {
@@ -130,8 +155,7 @@ pub(super) fn read_sessions(config_dir: &Path, session_id: Option<&str>) -> Vec<
         if session_id.is_some_and(|id| !path.to_string_lossy().contains(id)) {
             continue;
         }
-        let Ok(file) = File::open(path) else { continue };
-        if let Some(session) = parse_rollout(BufReader::new(file)) {
+        if let Some(session) = read_rollout(&path) {
             if session_id.is_some_and(|id| session.session_id != id) {
                 continue;
             }

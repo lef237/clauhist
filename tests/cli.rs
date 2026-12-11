@@ -404,7 +404,7 @@ fn write_executable(path: &std::path::Path, contents: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn write_codex_session(config: &std::path::Path, project: &str) {
+fn write_codex_session(config: &std::path::Path, project: &str) -> PathBuf {
     let dir = config.join("sessions/2026/10/30");
     std::fs::create_dir_all(&dir).unwrap();
     let lines = [
@@ -415,11 +415,20 @@ fn write_codex_session(config: &std::path::Path, project: &str) {
         serde_json::json!({"timestamp":"2026-10-30T01:02:00Z", "type":"event_msg",
             "payload":{"type":"agent_message", "message":"done"}}),
     ];
+    let path = dir.join("rollout-2026-10-30-codex-123.jsonl");
     std::fs::write(
-        dir.join("rollout-2026-10-30-codex-123.jsonl"),
+        &path,
         lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
     )
     .unwrap();
+    path
+}
+
+fn compress_codex_rollout(path: &std::path::Path) {
+    let input = std::fs::File::open(path).unwrap();
+    let output = std::fs::File::create(path.with_extension("jsonl.zst")).unwrap();
+    zstd::stream::copy_encode(input, output, 1).unwrap();
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -453,6 +462,32 @@ fn codex_preview_reads_rollouts_with_and_without_codex_home_override() {
 }
 
 #[test]
+fn codex_preview_reads_compressed_rollouts_and_prefers_the_plain_copy() {
+    let config = unique_temp_path("codex-compressed-preview");
+    let path = write_codex_session(&config, "/tmp/compressed");
+    compress_codex_rollout(&path);
+
+    let preview = || {
+        let output = std::process::Command::new(BIN)
+            .args(["--source", "codex", "preview", "codex-123"])
+            .env("CODEX_HOME", &config)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let compressed = preview();
+    assert!(compressed.contains("Project : /tmp/compressed"));
+    assert!(compressed.contains("日本語の Codex 履歴"));
+    assert!(compressed.contains("Messages: 1"));
+    assert!(!path.exists());
+
+    write_codex_session(&config, "/tmp/plain");
+    assert!(preview().contains("Project : /tmp/plain"));
+    std::fs::remove_dir_all(config).unwrap();
+}
+
+#[test]
 fn browser_switches_from_empty_claude_history_to_codex_and_preserves_resume_target() {
     let root = unique_temp_path("switch");
     let config = root.join("codex config");
@@ -460,7 +495,8 @@ fn browser_switches_from_empty_claude_history_to_codex_and_preserves_resume_targ
     let bin = root.join("bin");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    write_codex_session(&config, project.to_str().unwrap());
+    let rollout = write_codex_session(&config, project.to_str().unwrap());
+    compress_codex_rollout(&rollout);
     // Real fzf emits an expected key even if its empty selection exits with 1.
     write_executable(
         &bin.join("fzf"),
