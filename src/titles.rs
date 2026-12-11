@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,11 @@ const TAIL: u64 = 256 * 1024;
 /// line to be searchable; a session without one keeps an empty column and
 /// reads as it did before.
 pub fn insert_names(lines: &mut [String], config_dir: &Path) {
-    let titles = read_titles(&config_dir.join("projects"));
+    let listed: HashSet<&str> = lines
+        .iter()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    let titles = read_titles(&config_dir.join("projects"), &listed);
     for line in lines.iter_mut() {
         let session_id = line.split('\t').next().unwrap_or_default();
         // fzf reads one session per line and one column per tab, so either
@@ -59,10 +63,19 @@ const NAME_FIELD: usize = 4;
 
 /// Session names by session id, preferring the user's `/rename` over the
 /// generated name the way Claude Code's own session list does.
-fn read_titles(projects: &Path) -> HashMap<String, String> {
+///
+/// Only the transcripts of listed sessions are read. `projects/` also holds
+/// sessions that `history.jsonl` never records, two in three of them on one
+/// machine, and a name nobody sees is not worth reading.
+fn read_titles(projects: &Path, listed: &HashSet<&str>) -> HashMap<String, String> {
     let mut names = Names::default();
     for file in transcripts(projects) {
-        read_file(&file, TAIL, &mut names);
+        let Some(session_id) = file.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if listed.contains(session_id) {
+            read_file(&file, session_id, TAIL, &mut names);
+        }
     }
     names.ai.extend(names.custom);
     names.ai
@@ -77,17 +90,16 @@ struct Names {
 /// The window is where the name is expected, not where it has to be: a session
 /// whose last turns were one huge tool result, or a transcript from a Claude
 /// Code that wrote the record once, still gets its name from the whole file.
-fn read_file(file: &Path, tail: u64, names: &mut Names) {
+fn read_file(file: &Path, session_id: &str, tail: u64, names: &mut Names) {
     if let Some(window) = read_tail(file, tail) {
-        if window.contains(MARKER) {
-            scan(&window, names);
+        if scan(&window, session_id, names) {
             return;
         }
     }
     let Ok(content) = std::fs::read_to_string(file) else {
         return;
     };
-    scan(&content, names);
+    scan(&content, session_id, names);
 }
 
 /// The last `tail` bytes, minus the line the window opens in the middle of.
@@ -105,12 +117,17 @@ fn read_tail(file: &Path, tail: u64) -> Option<String> {
     Some(text.split_once('\n')?.1.to_string())
 }
 
-fn scan(content: &str, names: &mut Names) {
+/// Whether `content` named the session.
+fn scan(content: &str, session_id: &str, names: &mut Names) -> bool {
+    let mut found = false;
     for line in content.lines().filter(|line| line.contains(MARKER)) {
         let Ok(record) = serde_json::from_str::<TitleRecord>(line) else {
             continue;
         };
-        if record.session_id.is_empty() {
+        // A transcript can carry copies of another session's title records,
+        // which go stale once that session is renamed. Only a session's own
+        // transcript names it, so the order files are read in cannot matter.
+        if record.session_id != session_id {
             continue;
         }
         // A rename recorded after another rename wins; a generated name never
@@ -119,9 +136,11 @@ fn scan(content: &str, names: &mut Names) {
         match (record.kind.as_str(), record.custom, record.ai) {
             (CUSTOM_KIND, Some(title), _) => names.custom.insert(record.session_id, title),
             (AI_KIND, _, Some(title)) => names.ai.insert(record.session_id, title),
-            _ => None,
+            _ => continue,
         };
+        found = true;
     }
+    found
 }
 
 /// Every `projects/<project>/<session id>.jsonl`. Subagent transcripts sit one
@@ -171,6 +190,38 @@ mod tests {
         format!(r#"{{"type":"custom-title","customTitle":"{title}","sessionId":"{session_id}"}}"#)
     }
 
+    fn listed<'a>(session_ids: &[&'a str]) -> HashSet<&'a str> {
+        session_ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn read_titles_skips_the_transcripts_of_unlisted_sessions() {
+        let config = temp_config("unlisted");
+        write_transcript(&config, "alpha", &[&custom("alpha", "shown")]);
+        write_transcript(&config, "beta", &[&custom("beta", "never listed")]);
+
+        let titles = read_titles(&config.join("projects"), &listed(&["alpha"]));
+
+        assert_eq!(titles.len(), 1);
+        assert_eq!(titles.get("alpha"), Some(&"shown".to_string()));
+        std::fs::remove_dir_all(config).unwrap();
+    }
+
+    /// Another transcript may still hold the name a session had before its
+    /// latest rename; which file is read last must not decide the name.
+    #[test]
+    fn read_titles_ignores_a_copy_of_another_sessions_title() {
+        let config = temp_config("copy");
+        write_transcript(&config, "alpha", &[&custom("alpha", "current")]);
+        write_transcript(&config, "omega", &[&custom("alpha", "stale")]);
+
+        let titles = read_titles(&config.join("projects"), &listed(&["alpha", "omega"]));
+
+        assert_eq!(titles.get("alpha"), Some(&"current".to_string()));
+        assert!(!titles.contains_key("omega"));
+        std::fs::remove_dir_all(config).unwrap();
+    }
+
     #[test]
     fn read_titles_prefers_the_rename_over_a_later_generated_name() {
         let config = temp_config("rename");
@@ -186,7 +237,7 @@ mod tests {
             ],
         );
 
-        let titles = read_titles(&config.join("projects"));
+        let titles = read_titles(&config.join("projects"), &listed(&["alpha"]));
 
         assert_eq!(titles.get("alpha"), Some(&"baklog".to_string()));
         std::fs::remove_dir_all(config).unwrap();
@@ -201,7 +252,7 @@ mod tests {
             &[&ai("beta", "First guess"), &ai("beta", "Better guess")],
         );
 
-        let titles = read_titles(&config.join("projects"));
+        let titles = read_titles(&config.join("projects"), &listed(&["beta"]));
 
         assert_eq!(titles.get("beta"), Some(&"Better guess".to_string()));
         std::fs::remove_dir_all(config).unwrap();
@@ -221,7 +272,7 @@ mod tests {
             ],
         );
 
-        let titles = read_titles(&config.join("projects"));
+        let titles = read_titles(&config.join("projects"), &listed(&["gamma"]));
 
         assert!(titles.is_empty());
         std::fs::remove_dir_all(config).unwrap();
@@ -264,7 +315,7 @@ mod tests {
         );
         let mut names = Names::default();
 
-        read_file(&file, 1024, &mut names);
+        read_file(&file, "zeta", 1024, &mut names);
 
         assert_eq!(names.ai.get("zeta"), Some(&"Named just now".to_string()));
         std::fs::remove_dir_all(config).unwrap();
@@ -282,15 +333,40 @@ mod tests {
         );
         let mut names = Names::default();
 
-        read_file(&file, 1024, &mut names);
+        read_file(&file, "epsilon", 1024, &mut names);
 
         assert_eq!(names.ai.get("epsilon"), Some(&"Named long ago".to_string()));
         std::fs::remove_dir_all(config).unwrap();
     }
 
     #[test]
+    fn read_file_falls_back_when_the_window_names_only_another_session() {
+        let config = temp_config("foreign");
+        let file = write_transcript(
+            &config,
+            "eta",
+            &[
+                &ai("eta", "Named long ago"),
+                &"y".repeat(8192),
+                &ai("alpha", "Copied from elsewhere"),
+            ],
+        );
+        let mut names = Names::default();
+
+        read_file(&file, "eta", 1024, &mut names);
+
+        assert_eq!(names.ai.get("eta"), Some(&"Named long ago".to_string()));
+        assert!(!names.ai.contains_key("alpha"));
+        std::fs::remove_dir_all(config).unwrap();
+    }
+
+    #[test]
     fn read_titles_is_empty_without_a_projects_directory() {
-        assert!(read_titles(&std::env::temp_dir().join("clauhist-titles-missing")).is_empty());
+        assert!(read_titles(
+            &std::env::temp_dir().join("clauhist-titles-missing"),
+            &listed(&["alpha"])
+        )
+        .is_empty());
     }
 
     #[test]
