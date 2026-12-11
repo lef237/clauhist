@@ -41,7 +41,12 @@ pub fn insert_names(lines: &mut [String], config_dir: &Path) {
     let titles = read_titles(&config_dir.join("projects"));
     for line in lines.iter_mut() {
         let session_id = line.split('\t').next().unwrap_or_default();
-        let name = titles.get(session_id).cloned().unwrap_or_default();
+        // fzf reads one session per line and one column per tab, so either
+        // character in a name would split the row and break the selection.
+        let name = titles
+            .get(session_id)
+            .map(|name| name.replace(['\t', '\n'], " "))
+            .unwrap_or_default();
         let mut fields: Vec<&str> = line.split('\t').collect();
         fields.insert(NAME_FIELD - 1, &name);
         *line = fields.join("\t");
@@ -309,6 +314,27 @@ mod tests {
         );
         // fzf's --with-nth has to list every field a line now reaches.
         assert_eq!(lines[0].split('\t').count(), 6);
+        std::fs::remove_dir_all(config).unwrap();
+    }
+
+    /// Escaped in the JSON, so the name itself holds a real newline and tab.
+    #[test]
+    fn insert_names_keeps_a_name_with_a_newline_or_tab_on_one_row() {
+        let config = temp_config("control");
+        write_transcript(
+            &config,
+            "alpha",
+            &[&custom("alpha", r"two\nlines\tand a tab")],
+        );
+        let mut lines =
+            vec!["alpha\t2026-10-31 12:00\t✓ /home/user/project\thello\t(3)".to_string()];
+
+        insert_names(&mut lines, &config);
+
+        assert_eq!(
+            lines[0],
+            "alpha\t2026-10-31 12:00\t✓ /home/user/project\ttwo lines and a tab\thello\t(3)"
+        );
         std::fs::remove_dir_all(config).unwrap();
     }
 }
